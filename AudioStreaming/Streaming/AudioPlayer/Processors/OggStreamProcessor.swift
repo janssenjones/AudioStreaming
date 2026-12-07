@@ -49,9 +49,32 @@ final class OggStreamProcessor {
     private var pcmBuffer: AVAudioPCMBuffer?
     private let frameCount = 1024
     
-    // Seeking state (currently unused - seeking not fully supported)
-    // Future enhancement: implement proper seeking for local files
-    
+    // Seeking state.
+    //
+    // The decoders run on non-seekable callbacks, so a seek can't go through
+    // ov_time_seek / op_pcm_seek. Instead, like AudioFileStreamProcessor does for
+    // MP3/AAC, the source jumps to an estimated byte offset. Ogg decoders need the
+    // codec header pages before any audio page, so those are captured from the
+    // start of the stream and pushed again ahead of the new data.
+
+    /// Capacity of the decoder's compressed-data ring buffer.
+    private let decoderCapacityBytes = 2_097_152
+    /// Bytes the decoder needs buffered before it opens, as on first open.
+    private let openThresholdBytes = 16384
+    /// Header capture gives up beyond this; seeking is then unavailable.
+    /// Comment headers carrying cover art can run to a few hundred KB. Half the
+    /// ring buffer at most: a push into a full buffer blocks until the decoder
+    /// reads, and before reopening nothing reads.
+    private let maxHeaderCaptureBytes = 1_048_576
+    /// Stream bytes seen while looking for the end of the header pages.
+    private var headerScanBuffer = Data()
+    /// The codec header pages, once found; nil while still scanning.
+    private var headerPages: Data?
+    /// True once header capture has finished, successfully or not.
+    private var headerScanDone = false
+    /// Set by `processSeek()`: the decoder was re-primed and must reopen.
+    private var pendingReopen = false
+
     // Debug logging
     private var totalFramesProcessed = 0
     private var dataChunkCount = 0
@@ -88,6 +111,42 @@ final class OggStreamProcessor {
         decoder.destroy()
         isInitialized = false
         totalFramesProcessed = 0
+
+        headerScanBuffer = Data()
+        headerPages = nil
+        headerScanDone = false
+        pendingReopen = false
+    }
+
+    /// Feeds the header scanner until the codec header pages are known.
+    /// - Parameter data: The next bytes of the stream, in order from byte 0.
+    private func captureHeaderPages(from data: Data) {
+        guard !headerScanDone else { return }
+        headerScanBuffer.append(data)
+        switch OggHeaderScanner.scan(headerScanBuffer) {
+        case .needMoreData:
+            if headerScanBuffer.count > maxHeaderCaptureBytes {
+                Logger.debug("Ogg header pages exceed \(maxHeaderCaptureBytes) bytes; seeking disabled",
+                             category: .audioRendering)
+                headerScanBuffer = Data()
+                headerScanDone = true
+            }
+        case let .headerLength(length):
+            headerPages = headerScanBuffer.prefix(length)
+            headerScanBuffer = Data()
+            headerScanDone = true
+            if let entry = playerContext.audioReadingEntry {
+                // Lets duration() and the seek offset skip the header bytes.
+                entry.lock.lock()
+                entry.audioStreamState.dataOffset = UInt64(length)
+                entry.lock.unlock()
+            }
+        case .invalid:
+            Logger.debug("Couldn't find the Ogg header pages; seeking disabled",
+                         category: .audioRendering)
+            headerScanBuffer = Data()
+            headerScanDone = true
+        }
     }
     
     // MARK: - Data Processing
@@ -101,13 +160,29 @@ final class OggStreamProcessor {
         dataChunkCount += 1
         
         if !isInitialized {
-            decoder.create(capacityBytes: 2_097_152)
+            decoder.create(capacityBytes: decoderCapacityBytes)
             isInitialized = true
             totalFramesProcessed = 0
         }
-        
+
+        captureHeaderPages(from: data)
         decoder.push(data)
-        
+
+        // After a seek the decoder holds the header pages plus data from the new
+        // offset; reopen it once enough has arrived, as on first open. The stream
+        // format is unchanged, so the audio format setup isn't repeated.
+        if pendingReopen {
+            let needed = (headerPages?.count ?? 0) + openThresholdBytes
+            guard decoder.availableBytes() >= needed else { return noErr }
+            do {
+                try decoder.openIfNeeded()
+                pendingReopen = false
+                audioConverter?.reset()
+            } catch {
+                return noErr
+            }
+        }
+
         if !entry.audioStreamState.processedDataFormat {
             let availableBytes = decoder.availableBytes()
             
@@ -447,16 +522,62 @@ final class OggStreamProcessor {
     
     /// Process a seek request
     ///
-    /// Seeking is not supported for Ogg streams.
-    /// For HTTP streams, seeking is extremely difficult because:
-    /// 1. Need to find Ogg page boundaries
-    /// 2. Need codec headers to initialize decoder
-    /// 3. Headers are only at the beginning of the file
+    /// Works for local files and HTTP streams alike, the way
+    /// `AudioFileStreamProcessor.processSeek()` does for MP3/AAC: estimate the
+    /// byte offset from the duration, re-prime the decoder with the captured
+    /// header pages, and let the source continue from that offset (an HTTP Range
+    /// request for remote sources). The decoder resyncs on the next Ogg page.
     ///
-    /// Note: Future enhancement could support seeking in local files
-    /// by fetching headers and using libvorbisfile's built-in seeking.
+    /// Like the MP3/AAC path, the landing point is an estimate from the average
+    /// bitrate, so on variable-bitrate files it can be off by a few seconds.
+    /// Decoding also resumes only at the next page boundary, and encoders put
+    /// up to a second of audio on a page (opusenc's default), so playback can
+    /// start up to about a second after the estimate. The position shown is the
+    /// requested time.
+    ///
+    /// Does nothing until the header pages are known, or when they couldn't be
+    /// captured (larger than `maxHeaderCaptureBytes`, or not a plain Ogg stream).
     func processSeek() {
-        // Seeking not supported - UI should check AudioPlayer.isSeekable
+        guard let readingEntry = playerContext.audioReadingEntry,
+              let headerPages = headerPages,
+              isInitialized,
+              readingEntry.length > 0 else {
+            return
+        }
+
+        let duration = readingEntry.duration()
+        guard duration > 0 else { return }
+
+        let dataOffset = Double(headerPages.count)
+        let dataLengthInBytes = Double(readingEntry.length) - dataOffset
+        guard dataLengthInBytes > 0 else { return }
+
+        let seekTime = min(max(readingEntry.seekRequest.time, 0), duration)
+        var seekByteOffset = Int(dataOffset + (seekTime / duration) * dataLengthInBytes)
+        // Leave room for at least one page plus the open threshold before EOF.
+        let latestOffset = readingEntry.length - openThresholdBytes
+        if seekByteOffset > latestOffset {
+            seekByteOffset = max(Int(dataOffset), latestOffset)
+        }
+
+        readingEntry.lock.lock()
+        readingEntry.seekTime = seekTime
+        readingEntry.lock.unlock()
+
+        // Fresh decoder and ring buffer, primed with the header pages. The
+        // source's next bytes start mid-page; libogg skips to the next capture
+        // pattern, so the decoder resyncs on the following page.
+        decoder.destroy()
+        decoder.create(capacityBytes: decoderCapacityBytes)
+        decoder.push(headerPages)
+        pendingReopen = true
+        audioConverter?.reset()
+
+        readingEntry.reset()
+        readingEntry.seek(at: seekByteOffset)
+        rendererContext.waitingForDataAfterSeekFrameCount.write { $0 = 0 }
+        playerContext.setInternalState(to: .waitingForDataAfterSeek)
+        rendererContext.resetBuffers()
     }
     
     // MARK: - Helper Methods

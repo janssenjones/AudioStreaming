@@ -98,20 +98,21 @@ open class AudioPlayer {
     /// Indicates whether seeking is supported for the currently playing audio
     ///
     /// Returns `false` if:
-    /// - The audio format doesn't support seeking (e.g., Ogg Vorbis streams)
+    /// - The stream is Ogg and its total length is unknown (a byte offset can't be estimated)
     /// - The stream has no valid duration (e.g., live radio streams)
     ///
     /// Use this property to enable/disable seek controls in your UI
     public var isSeekable: Bool {
         guard playerContext.internalState != .pendingNext else { return true }
-        
+
         playerContext.entriesLock.lock()
         let playingEntry = playerContext.audioPlayingEntry
         playerContext.entriesLock.unlock()
         guard let entry = playingEntry else { return true }
-        
-        // Check if format supports seeking (Ogg Vorbis doesn't)
-        if entry.audioFileHint == kAudioFileOggType {
+
+        // Ogg seeks by byte offset from the start (OggStreamProcessor.processSeek),
+        // which needs the total length.
+        if entry.audioFileHint == kAudioFileOggType, entry.length <= 0 {
             return false
         }
         
