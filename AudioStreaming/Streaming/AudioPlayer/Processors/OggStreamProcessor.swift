@@ -530,7 +530,10 @@ final class OggStreamProcessor {
     ///
     /// Like the MP3/AAC path, the landing point is an estimate from the average
     /// bitrate, so on variable-bitrate files it can be off by a few seconds.
-    /// The position shown is the requested time.
+    /// Decoding also resumes only at the next page boundary, and encoders put
+    /// up to a second of audio on a page (opusenc's default), so playback can
+    /// start up to about a second after the estimate. The position shown is the
+    /// requested time.
     ///
     /// Does nothing until the header pages are known, or when they couldn't be
     /// captured (larger than `maxHeaderCaptureBytes`, or not a plain Ogg stream).

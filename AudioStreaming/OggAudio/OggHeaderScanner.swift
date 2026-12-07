@@ -45,15 +45,15 @@ enum OggHeaderScanner {
                 for i in 0..<8 {
                     granule |= UInt64(bytes[offset + 6 + i]) << (8 * UInt64(i))
                 }
+                if granule != 0, granule != noPacketEnds {
+                    // First audio page. A stream must have at least one header page.
+                    return headerPages > 0 ? .headerLength(offset) : .invalid
+                }
                 let segmentCount = Int(bytes[offset + 26])
                 guard bytes.count - offset >= 27 + segmentCount else { return .needMoreData }
                 var bodyLength = 0
                 for i in 0..<segmentCount {
                     bodyLength += Int(bytes[offset + 27 + i])
-                }
-                if granule != 0, granule != noPacketEnds {
-                    // First audio page. A stream must have at least one header page.
-                    return headerPages > 0 ? .headerLength(offset) : .invalid
                 }
                 let pageLength = 27 + segmentCount + bodyLength
                 guard bytes.count - offset >= pageLength else { return .needMoreData }

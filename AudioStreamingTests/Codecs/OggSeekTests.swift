@@ -86,15 +86,19 @@ final class OggSeekTests: XCTestCase {
     // MARK: - Decoding after a seek
 
     func testOpusDecodesFromMidStreamAfterHeaderPages() throws {
+        // This fixture holds one second per page (opusenc's default page delay):
+        // header pages, then pages ending at 1.0 s and 2.0 s, then a short tail.
+        // A cut a quarter of the way in lands inside the first audio page, so
+        // decoding resumes at the next page boundary, 1.0 s in.
         let data = try fixture("opus-tone-stereo-48k", "opus")
         let full = try decodeOpus(data)
-        let seeked = try decodeOpus(try seekStream(data, fraction: 0.5).stream)
+        let seeked = try decodeOpus(try seekStream(data, fraction: 0.25).stream)
 
         XCTAssertGreaterThan(seeked.frames, 0, "no audio after the seek")
         XCTAssertLessThan(seeked.frames, full.frames, "decoded from the start instead of the offset")
-        // Roughly half the tone remains; allow for the partial page that's skipped.
-        XCTAssertEqual(Double(seeked.frames), Double(full.frames) / 2, accuracy: Double(full.frames) * 0.2)
-        XCTAssertGreaterThan(seeked.peak, 0.1, "decoded silence")
+        XCTAssertEqual(Double(seeked.frames), Double(full.frames) / 2, accuracy: Double(full.frames) * 0.1,
+                       "should resume at the next page boundary and decode to the end")
+        XCTAssertGreaterThan(seeked.peak, full.peak * 0.5, "decoded silence")
     }
 
     func testVorbisDecodesFromMidStreamAfterHeaderPages() throws {
@@ -104,7 +108,7 @@ final class OggSeekTests: XCTestCase {
 
         XCTAssertGreaterThan(seeked.frames, 0, "no audio after the seek")
         XCTAssertLessThan(seeked.frames, full.frames, "decoded from the start instead of the offset")
-        XCTAssertGreaterThan(seeked.peak, 0.1, "decoded silence")
+        XCTAssertGreaterThan(seeked.peak, full.peak * 0.5, "decoded silence")
     }
 
     // MARK: - Bridge helpers
